@@ -50,6 +50,14 @@ static bool havePath;
 static bool pendingLoad;    /* deferred until first retro_run (options ready) */
 static int pendingPlayers;
 static bool menuActive;     /* in-core boot menu (single-ROM quick path) */
+/* retro_serialize_size for the current session (0 = no session). libretro
+ * forbids the size from growing between retro_load_game and
+ * retro_unload_game, and netplay compares it between peers, so it is measured
+ * once when the sessions are built (_doLoad, before the first frame: same
+ * value on every machine for the same ROM and console count) and dropped
+ * when they go away. A new session (other console count, other ROM, boot
+ * menu pick) measures again. */
+static size_t sessionStateSize;
 static unsigned lastWidth = 240;
 static unsigned lastHeight = 160;
 
@@ -549,9 +557,11 @@ static void _setupPlayerMaps(void) {
 }
 
 static bool _doLoad(int nPlayers, const void* data, size_t size, const char* path) {
+	sessionStateSize = 0;
 	if (!sp_load(&sp, nPlayers, data, size, &vid)) {
 		return false;
 	}
+	sessionStateSize = sp_serialize_size(&sp);
 	_setupPlayerMaps();
 	advertisedRate = sp.players[0].core->audioSampleRate(sp.players[0].core);
 	_geometryFromPlayers(nPlayers);
@@ -701,6 +711,7 @@ void retro_init(void) {
 
 void retro_deinit(void) {
 	sp_deinit(&sp);
+	sessionStateSize = 0;
 	free(vid.out);
 	memset(&vid, 0, sizeof(vid));
 	free(romCopy);
@@ -889,6 +900,7 @@ void retro_unload_game(void) {
 	 * cycle (content change, savestate state-load, netplay sync) from a reset. */
 	_spLogLine("frontend requested UNLOAD (retro_unload_game)");
 	sp_deinit(&sp);
+	sessionStateSize = 0; /* the next session measures its own size */
 	free(romCopy);
 	romCopy = NULL;
 	romCopySize = 0;
@@ -913,13 +925,14 @@ size_t retro_serialize_size(void) {
 	if (!sp.nPlayers) {
 		return 0;
 	}
-	/* Fixed at first call per session via the padded measure in instances.c:
-	 * the value must never INCREASE during a session, so measure generously. */
-	static size_t cached = 0;
-	if (!cached) {
-		cached = sp_serialize_size(&sp);
+	/* Fixed for the session by _doLoad (padded measure in instances.c). The
+	 * old function-level static was never cleared, so a second session in the
+	 * same process kept the first one's size: 2 then 4 consoles = every save
+	 * refused, 4 then 2 = a size no fresh peer has (netplay refuses it). */
+	if (!sessionStateSize) {
+		sessionStateSize = sp_serialize_size(&sp);
 	}
-	return cached;
+	return sessionStateSize;
 }
 
 bool retro_serialize(void* data, size_t size) {
